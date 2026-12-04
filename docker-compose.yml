@@ -1,0 +1,21 @@
+services:
+  db:
+    # pgvector image: Pagila's film_embedding table needs the vector extension.
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: demo
+    ports:
+      - "${PG_PORT:-5432}:5432"
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - ./db/dumps:/dumps:ro
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d demo"]
+      interval: 2s
+      retries: 60
+
+volumes:
+  pgdata:

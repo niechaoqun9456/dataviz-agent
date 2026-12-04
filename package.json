@@ -1,0 +1,26 @@
+{
+  "name": "dataviz-agent",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "db:fetch": "./db/fetch.sh",
+    "db:up": "./db/fetch.sh && docker compose up -d --wait",
+    "db:reset": "docker compose down -v && pnpm db:up",
+    "ask": "node --env-file-if-exists=.env src/cli.ts",
+    "test": "node --test 'src/**/*.test.ts'",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "libpg-query": "^18.3.0",
+    "openai": "^7.68.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "typescript": "^7.0.2"
+  }
+}
