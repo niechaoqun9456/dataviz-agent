@@ -11,7 +11,9 @@
     "db:reset": "docker compose down -v && pnpm db:up",
     "ask": "node --env-file-if-exists=.env src/cli.ts",
     "test": "node --test 'src/**/*.test.ts'",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "format": "prettier --write .",
+    "check": "prettier --check . && tsc && pnpm test"
   },
   "dependencies": {
     "libpg-query": "^18.3.0",
@@ -21,6 +23,7 @@
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
+    "prettier": "^3.10.2",
     "typescript": "^7.0.2"
   }
 }

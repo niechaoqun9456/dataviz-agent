@@ -4,7 +4,10 @@ import { checkReadOnlySql } from './sql-guard.ts';
 
 test('accepts a single SELECT and returns it without the semicolon', async () => {
   const sql = `WITH t AS (SELECT 1 AS n) SELECT n FROM t ORDER BY n; -- trailing note`;
-  assert.deepEqual(await checkReadOnlySql(sql), { ok: true, statement: 'WITH t AS (SELECT 1 AS n) SELECT n FROM t ORDER BY n' });
+  assert.deepEqual(await checkReadOnlySql(sql), {
+    ok: true,
+    statement: 'WITH t AS (SELECT 1 AS n) SELECT n FROM t ORDER BY n',
+  });
 });
 
 test('keeps non-ASCII text intact when slicing the statement', async () => {

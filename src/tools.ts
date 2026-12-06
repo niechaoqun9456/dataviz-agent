@@ -1,151 +1,171 @@
+/**
+ * The tools the agent can call. A tool throws when its arguments or query are
+ * wrong; runTool turns every failure into error text the model reads and fixes,
+ * so one bad call never crashes the run.
+ *
+ * To add a tool: define it below with defineTool and add it to `tools`.
+ */
 import type OpenAI from 'openai';
 import { MAX_ROWS, quoteIdent, readOnlyQuery, runCappedQuery } from './db.ts';
 import { checkReadOnlySql } from './sql-guard.ts';
 
 type ToolDefinition = OpenAI.Chat.Completions.ChatCompletionFunctionTool;
-type Tool = { definition: ToolDefinition; run: (args: Record<string, unknown>) => Promise<unknown> };
+type ToolArgs = Record<string, unknown>;
 
-/** Errors a tool reports back to the model so it can correct itself. */
-export class ToolInputError extends Error {}
+type Tool = {
+  name: string;
+  description: string;
+  /** JSON Schema of each argument; every argument is required. */
+  args: Record<string, object>;
+  run: (args: ToolArgs) => Promise<unknown>;
+};
 
-function tool(
-  name: string,
-  description: string,
-  properties: Record<string, object>,
-  run: Tool['run'],
-): [string, Tool] {
-  const definition: ToolDefinition = {
-    type: 'function',
-    function: {
-      name,
-      description,
-      parameters: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false },
+export type ToolResult = { ok: boolean; output: string };
+
+const SAMPLE_ROW_COUNT = 5;
+const MAX_CELL_CHARS = 120;
+
+const listTables: Tool = {
+  name: 'list_tables',
+  description:
+    'List every schema and the tables and views in it, with approximate row counts. Call this first to find where the data lives.',
+  args: {},
+  async run() {
+    const { rows } = await readOnlyQuery(`
+      SELECT n.nspname AS schema, c.relname AS name, c.relkind IN ('v', 'm') AS is_view,
+             GREATEST(c.reltuples, 0)::bigint AS approx_rows
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind IN ('r', 'p', 'v', 'm')   -- tables, partitioned tables, views, materialized views
+        AND NOT c.relispartition                -- list a partitioned table once, not each partition
+        AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+        AND n.nspname NOT LIKE 'pg_toast%'
+        AND has_table_privilege(c.oid, 'SELECT')
+      ORDER BY schema, is_view, name`);
+
+    const tablesBySchema: Record<string, string[]> = {};
+    for (const row of rows) {
+      const label = row.is_view ? `${row.name} (view)` : `${row.name} (~${row.approx_rows} rows)`;
+      (tablesBySchema[row.schema as string] ??= []).push(label);
+    }
+    return tablesBySchema;
+  },
+};
+
+const describeTable: Tool = {
+  name: 'describe_table',
+  description: 'Show the columns, types, primary key, and foreign keys of one table or view.',
+  args: { schema: { type: 'string' }, table: { type: 'string' } },
+  async run(args) {
+    const schema = requireString(args, 'schema');
+    const table = requireString(args, 'table');
+    // to_regclass returns NULL for a missing table, so both queries then return no rows.
+    const tableOid = `to_regclass(format('%I.%I', $1::text, $2::text))`;
+
+    const columns = await readOnlyQuery(
+      `SELECT attname AS name, format_type(atttypid, atttypmod) AS type, NOT attnotnull AS nullable
+       FROM pg_attribute
+       WHERE attrelid = ${tableOid} AND attnum > 0 AND NOT attisdropped
+       ORDER BY attnum`,
+      [schema, table],
+    );
+    if (columns.rows.length === 0) {
+      throw new Error(`No table or view named ${schema}.${table}. Use list_tables.`);
+    }
+
+    const keys = await readOnlyQuery(
+      `SELECT contype AS kind, pg_get_constraintdef(oid) AS definition
+       FROM pg_constraint
+       WHERE conrelid = ${tableOid} AND contype IN ('p', 'f')`,
+      [schema, table],
+    );
+    return {
+      columns: columns.rows,
+      primary_key: keys.rows.find((key) => key.kind === 'p')?.definition ?? null,
+      foreign_keys: keys.rows.filter((key) => key.kind === 'f').map((key) => key.definition),
+    };
+  },
+};
+
+const sampleRows: Tool = {
+  name: 'sample_rows',
+  description: `Return up to ${SAMPLE_ROW_COUNT} rows from a table to see what its values look like (formats, codes, date ranges).`,
+  args: { schema: { type: 'string' }, table: { type: 'string' } },
+  async run(args) {
+    const table = `${quoteIdent(requireString(args, 'schema'))}.${quoteIdent(requireString(args, 'table'))}`;
+    const { rows } = await readOnlyQuery(`SELECT * FROM ${table} LIMIT ${SAMPLE_ROW_COUNT}`);
+    return truncateLongText(rows);
+  },
+};
+
+const runSql: Tool = {
+  name: 'run_sql',
+  description:
+    `Run one read-only PostgreSQL SELECT and return its rows (at most ${MAX_ROWS}). ` +
+    'Schema-qualify every table, such as chinook.invoice. Aggregate in SQL rather than fetching raw rows.',
+  args: { sql: { type: 'string' } },
+  async run(args) {
+    const check = await checkReadOnlySql(requireString(args, 'sql'));
+    if (!check.ok) throw new Error(check.error);
+
+    const result = await runCappedQuery(check.statement);
+    return {
+      columns: result.columns,
+      row_count: result.rows.length,
+      truncated: result.truncated,
+      rows: truncateLongText(result.rows),
+    };
+  },
+};
+
+const tools: Tool[] = [listTables, describeTable, sampleRows, runSql];
+
+/** The tool list in the format the chat completions API expects. */
+export const toolDefinitions: ToolDefinition[] = tools.map((tool) => ({
+  type: 'function',
+  function: {
+    name: tool.name,
+    description: tool.description,
+    parameters: {
+      type: 'object',
+      properties: tool.args,
+      required: Object.keys(tool.args),
+      additionalProperties: false,
     },
-  };
-  return [name, { definition, run }];
+  },
+}));
+
+/** Runs one tool call from the model. Never throws: failures come back as `ok: false` with error text. */
+export async function runTool(name: string, rawArgs: string): Promise<ToolResult> {
+  const tool = tools.find((candidate) => candidate.name === name);
+  if (!tool) return { ok: false, output: `Error: unknown tool "${name}".` };
+
+  try {
+    const args: ToolArgs = rawArgs.trim() === '' ? {} : JSON.parse(rawArgs);
+    return { ok: true, output: JSON.stringify(await tool.run(args)) };
+  } catch (error) {
+    const message =
+      error instanceof SyntaxError ? `arguments are not valid JSON (${error.message})` : (error as Error).message;
+    return { ok: false, output: `Error: ${message}` };
+  }
 }
 
-function stringArg(args: Record<string, unknown>, name: string): string {
+function requireString(args: ToolArgs, name: string): string {
   const value = args[name];
-  if (typeof value !== 'string' || value.trim() === '') throw new ToolInputError(`"${name}" must be a non-empty string.`);
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`"${name}" must be a non-empty string.`);
+  }
   return value;
 }
 
-// Long text cells (descriptions, full-text vectors) waste context and never help a chart.
-function compactRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+/** Long text cells (descriptions, full-text vectors) waste context and never help answer a question. */
+function truncateLongText(rows: Record<string, unknown>[]): Record<string, unknown>[] {
   return rows.map((row) =>
     Object.fromEntries(
-      Object.entries(row).map(([key, value]) => [
-        key,
-        typeof value === 'string' && value.length > 120 ? `${value.slice(0, 120)}…` : value,
+      Object.entries(row).map(([column, value]) => [
+        column,
+        typeof value === 'string' && value.length > MAX_CELL_CHARS ? `${value.slice(0, MAX_CELL_CHARS)}…` : value,
       ]),
     ),
   );
-}
-
-const LIST_TABLES_SQL = `
-  SELECT n.nspname AS schema, c.relname AS name,
-         CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END AS kind,
-         GREATEST(c.reltuples, 0)::bigint AS approx_rows
-  FROM pg_class c
-  JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind IN ('r', 'p', 'v', 'm')
-    AND NOT c.relispartition
-    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND n.nspname NOT LIKE 'pg_toast%'
-    AND has_table_privilege(c.oid, 'SELECT')
-  ORDER BY 1, 3, 2`;
-
-const tools = new Map<string, Tool>([
-  tool(
-    'list_tables',
-    'List every schema and the tables and views in it, with approximate row counts. Call this first to find where the data lives.',
-    {},
-    async () => {
-      const { rows } = await readOnlyQuery(LIST_TABLES_SQL);
-      const schemas: Record<string, string[]> = {};
-      for (const row of rows) {
-        const label = row.kind === 'view' ? `${row.name} (view)` : `${row.name} (~${row.approx_rows} rows)`;
-        (schemas[row.schema as string] ??= []).push(label);
-      }
-      return schemas;
-    },
-  ),
-
-  tool(
-    'describe_table',
-    'Show the columns, types, primary key, and foreign keys of one table or view.',
-    { schema: { type: 'string' }, table: { type: 'string' } },
-    async (args) => {
-      const schema = stringArg(args, 'schema');
-      const table = stringArg(args, 'table');
-      const columns = await readOnlyQuery(
-        `SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type, NOT a.attnotnull AS nullable
-         FROM pg_attribute a
-         WHERE a.attrelid = to_regclass(format('%I.%I', $1::text, $2::text))
-           AND a.attnum > 0 AND NOT a.attisdropped
-         ORDER BY a.attnum`,
-        [schema, table],
-      );
-      if (columns.rows.length === 0) throw new ToolInputError(`No table or view named ${schema}.${table}. Use list_tables.`);
-      const constraints = await readOnlyQuery(
-        `SELECT contype, pg_get_constraintdef(oid) AS definition
-         FROM pg_constraint
-         WHERE conrelid = to_regclass(format('%I.%I', $1::text, $2::text)) AND contype IN ('p', 'f')`,
-        [schema, table],
-      );
-      return {
-        columns: columns.rows,
-        primary_key: constraints.rows.find((c) => c.contype === 'p')?.definition ?? null,
-        foreign_keys: constraints.rows.filter((c) => c.contype === 'f').map((c) => c.definition),
-      };
-    },
-  ),
-
-  tool(
-    'sample_rows',
-    'Return up to 5 rows from a table to see what its values look like (formats, codes, date ranges).',
-    { schema: { type: 'string' }, table: { type: 'string' } },
-    async (args) => {
-      const target = `${quoteIdent(stringArg(args, 'schema'))}.${quoteIdent(stringArg(args, 'table'))}`;
-      const { rows } = await readOnlyQuery(`SELECT * FROM ${target} LIMIT 5`);
-      return compactRows(rows);
-    },
-  ),
-
-  tool(
-    'run_sql',
-    `Run one read-only PostgreSQL SELECT and return its rows (at most ${MAX_ROWS}). Schema-qualify every table, such as chinook.invoice. Aggregate in SQL rather than fetching raw rows.`,
-    { sql: { type: 'string' } },
-    async (args) => {
-      const check = await checkReadOnlySql(stringArg(args, 'sql'));
-      if (!check.ok) throw new ToolInputError(check.error);
-      const result = await runCappedQuery(check.statement);
-      return {
-        columns: result.columns,
-        row_count: result.rows.length,
-        truncated: result.truncated,
-        rows: compactRows(result.rows),
-      };
-    },
-  ),
-]);
-
-export const toolDefinitions: ToolDefinition[] = [...tools.values()].map((t) => t.definition);
-
-/**
- * Runs a tool call from the model. Bad arguments and database errors come back
- * as an error string instead of throwing, so the model can read it and retry.
- */
-export async function runTool(name: string, rawArgs: string): Promise<{ ok: boolean; output: string }> {
-  const selected = tools.get(name);
-  if (!selected) return { ok: false, output: `Error: unknown tool "${name}".` };
-  try {
-    const args = rawArgs.trim() === '' ? {} : JSON.parse(rawArgs);
-    const result = await selected.run(args);
-    return { ok: true, output: JSON.stringify(result) };
-  } catch (error) {
-    const message = error instanceof SyntaxError ? `arguments are not valid JSON (${error.message})` : (error as Error).message;
-    return { ok: false, output: `Error: ${message}` };
-  }
 }

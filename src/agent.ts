@@ -1,10 +1,19 @@
+/**
+ * The agent loop: send the conversation to the model, run every tool call it
+ * makes, append the results, and repeat until the model answers without
+ * calling a tool or the step limit is reached. Every model call and tool call
+ * is recorded in a RunTrace.
+ */
 import OpenAI from 'openai';
 import { randomUUID } from 'node:crypto';
+import { SYSTEM_PROMPT } from './prompt.ts';
 import { runTool, toolDefinitions } from './tools.ts';
 
 type Message = OpenAI.Chat.Completions.ChatCompletionMessageParam;
-// DeepSeek adds reasoning_content, which the OpenAI types do not know about.
-type AssistantMessage = OpenAI.Chat.Completions.ChatCompletionMessage & { reasoning_content?: string | null };
+
+// DeepSeek adds fields that the OpenAI SDK types do not declare.
+type DeepSeekMessage = OpenAI.Chat.Completions.ChatCompletionMessage & { reasoning_content?: string | null };
+type DeepSeekUsage = OpenAI.CompletionUsage & { prompt_cache_hit_tokens?: number };
 
 export type Usage = { prompt_tokens: number; completion_tokens: number; prompt_cache_hit_tokens: number };
 
@@ -21,45 +30,23 @@ export type RunTrace = {
   status: 'answered' | 'step_limit' | 'error';
   answer: string | null;
   error?: string;
+  /** Totals across all model calls. */
   usage: Usage;
   steps: TraceStep[];
 };
 
-const SYSTEM_PROMPT = `You are a data analyst agent connected to a PostgreSQL database.
-Answer the user's question using only data you queried from that database.
-
-How to work:
-- Explore before querying: use list_tables, then describe_table on the tables you need, and sample_rows when value formats matter.
-- Write PostgreSQL. Schema-qualify every table, such as chinook.invoice.
-- Aggregate in SQL. Fetch only the rows that answer the question.
-- If a query fails, read the error, fix the query, and try again.
-- If the question is ambiguous, pick the most reasonable reading and state that assumption in your answer.
-- If the data cannot answer the question, say so instead of guessing.
-
-Final answer: a short direct answer with the key numbers, the assumptions you made, and the final SQL in a sql code block.
-Never state a number that did not come from a query result.`;
-
 export type AgentOptions = {
   client: OpenAI;
   model: string;
+  /** Maximum number of model calls. Default 20. */
   maxSteps?: number;
+  /** Called after each model call and tool call, for live output. */
   onStep?: (step: TraceStep) => void;
 };
 
 export async function runAgent(question: string, options: AgentOptions): Promise<RunTrace> {
   const { client, model, maxSteps = 20, onStep } = options;
-  const started = Date.now();
-  const trace: RunTrace = {
-    id: `${new Date(started).toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`,
-    question,
-    model,
-    startedAt: new Date(started).toISOString(),
-    durationMs: 0,
-    status: 'step_limit',
-    answer: null,
-    usage: { prompt_tokens: 0, completion_tokens: 0, prompt_cache_hit_tokens: 0 },
-    steps: [],
-  };
+  const trace = newTrace(question, model);
   const record = (step: TraceStep) => {
     trace.steps.push(step);
     onStep?.(step);
@@ -72,25 +59,18 @@ export async function runAgent(question: string, options: AgentOptions): Promise
 
   try {
     for (let step = 0; step < maxSteps; step++) {
-      const callStarted = Date.now();
-      const response = await client.chat.completions.create({ model, messages, tools: toolDefinitions });
-      const message = response.choices[0].message as AssistantMessage;
-      const usage = {
-        prompt_tokens: response.usage?.prompt_tokens ?? 0,
-        completion_tokens: response.usage?.completion_tokens ?? 0,
-        prompt_cache_hit_tokens: (response.usage as { prompt_cache_hit_tokens?: number } | undefined)?.prompt_cache_hit_tokens ?? 0,
-      };
-      for (const key of Object.keys(usage) as (keyof Usage)[]) trace.usage[key] += usage[key];
+      const { message, usage, durationMs } = await callModel(client, model, messages);
+      addUsage(trace.usage, usage);
       record({
         type: 'model',
-        durationMs: Date.now() - callStarted,
+        durationMs,
         usage,
         reasoning: message.reasoning_content ?? null,
         content: message.content,
       });
 
-      // In thinking mode with tools, DeepSeek requires every earlier reasoning_content
-      // to be sent back, so keep the assistant message whole.
+      // In thinking mode with tools, DeepSeek rejects the request unless every earlier
+      // reasoning_content is sent back, so keep the assistant message whole.
       messages.push(message as Message);
 
       const toolCalls = (message.tool_calls ?? []).filter((call) => call.type === 'function');
@@ -101,23 +81,56 @@ export async function runAgent(question: string, options: AgentOptions): Promise
       }
 
       for (const call of toolCalls) {
-        const toolStarted = Date.now();
-        const result = await runTool(call.function.name, call.function.arguments);
-        record({
-          type: 'tool',
-          name: call.function.name,
-          args: call.function.arguments,
-          durationMs: Date.now() - toolStarted,
-          ...result,
-        });
+        const { name, arguments: args } = call.function;
+        const started = Date.now();
+        const result = await runTool(name, args);
+        record({ type: 'tool', name, args, durationMs: Date.now() - started, ...result });
         messages.push({ role: 'tool', tool_call_id: call.id, content: result.output });
       }
     }
   } catch (error) {
+    // Tool failures never reach here (runTool returns them); this is an API or network failure.
     trace.status = 'error';
     trace.error = (error as Error).message;
   }
 
-  trace.durationMs = Date.now() - started;
+  trace.durationMs = Date.now() - Date.parse(trace.startedAt);
   return trace;
+}
+
+async function callModel(client: OpenAI, model: string, messages: Message[]) {
+  const started = Date.now();
+  const response = await client.chat.completions.create({ model, messages, tools: toolDefinitions });
+  const usage = response.usage as DeepSeekUsage | undefined;
+  return {
+    message: response.choices[0].message as DeepSeekMessage,
+    durationMs: Date.now() - started,
+    usage: {
+      prompt_tokens: usage?.prompt_tokens ?? 0,
+      completion_tokens: usage?.completion_tokens ?? 0,
+      prompt_cache_hit_tokens: usage?.prompt_cache_hit_tokens ?? 0,
+    },
+  };
+}
+
+function newTrace(question: string, model: string): RunTrace {
+  const startedAt = new Date().toISOString();
+  return {
+    // Sortable by time and safe as a file name.
+    id: `${startedAt.replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`,
+    question,
+    model,
+    startedAt,
+    durationMs: 0,
+    status: 'step_limit', // Overwritten unless the loop runs out of steps.
+    answer: null,
+    usage: { prompt_tokens: 0, completion_tokens: 0, prompt_cache_hit_tokens: 0 },
+    steps: [],
+  };
+}
+
+function addUsage(total: Usage, usage: Usage): void {
+  total.prompt_tokens += usage.prompt_tokens;
+  total.completion_tokens += usage.completion_tokens;
+  total.prompt_cache_hit_tokens += usage.prompt_cache_hit_tokens;
 }
