@@ -2,11 +2,12 @@
  * `pnpm ask "<question>"`: runs the agent once, prints each step as it
  * happens, then prints the answer and saves the full trace to runs/<id>.json.
  */
-import OpenAI from 'openai';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { styleText } from 'node:util';
 import { runAgent, type RunTrace, type TraceStep } from './agent.ts';
 import { closePool } from './db.ts';
+import { createClient, MODEL } from './llm.ts';
+import { newSession } from './session.ts';
+import { saveTrace } from './traces.ts';
 
 const question = process.argv.slice(2).join(' ').trim();
 if (!question) {
@@ -18,11 +19,12 @@ if (!process.env.DEEPSEEK_API_KEY) {
   process.exit(2);
 }
 
-// DeepSeek's API is OpenAI-compatible, so the OpenAI SDK works with a different base URL.
-const client = new OpenAI({ apiKey: process.env.DEEPSEEK_API_KEY, baseURL: 'https://api.deepseek.com' });
-const model = process.env.DEEPSEEK_MODEL ?? 'deepseek-flash';
-
-const trace = await runAgent(question, { client, model, onStep: printStep });
+const trace = await runAgent(question, {
+  client: createClient(),
+  model: MODEL,
+  session: newSession(),
+  onStep: printStep,
+});
 await closePool();
 const tracePath = await saveTrace(trace);
 
@@ -30,6 +32,7 @@ console.log();
 if (trace.status === 'answered') console.log(trace.answer);
 else if (trace.status === 'error') console.log(styleText('red', `Run failed: ${trace.error}`));
 else console.log(styleText('red', 'Stopped: step limit reached.'));
+if (trace.chart) console.log(styleText('dim', '\nChart saved in the trace. Open the web UI (pnpm dev) to see it.'));
 console.log(styleText('dim', `\n${summarize(trace)}\ntrace: ${tracePath}`));
 
 process.exit(trace.status === 'answered' ? 0 : 1);
@@ -53,13 +56,6 @@ function summarize(trace: RunTrace): string {
     `${trace.status} in ${seconds}s, ${trace.steps.length} steps, ` +
     `${prompt_tokens} prompt tokens (${prompt_cache_hit_tokens} cached), ${completion_tokens} completion tokens`
   );
-}
-
-async function saveTrace(trace: RunTrace): Promise<string> {
-  await mkdir('runs', { recursive: true });
-  const path = `runs/${trace.id}.json`;
-  await writeFile(path, JSON.stringify(trace, null, 2));
-  return path;
 }
 
 function oneLine(text: string, maxChars = 160): string {

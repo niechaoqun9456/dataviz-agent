@@ -9,10 +9,20 @@ import pg from 'pg';
 export const MAX_ROWS = 200;
 const STATEMENT_TIMEOUT_MS = 5_000;
 
-const pool = new pg.Pool({
+// pg returns bigint and numeric as strings to avoid precision loss. Charts and the model
+// need numbers, and sample data never exceeds double precision, so parse them.
+pg.types.setTypeParser(pg.types.builtins.INT8, Number);
+pg.types.setTypeParser(pg.types.builtins.NUMERIC, Number);
+// Keep DATE as 'YYYY-MM-DD'. The default parses it into a Date at local midnight,
+// which shifts the day once serialized as UTC.
+pg.types.setTypeParser(pg.types.builtins.DATE, (value) => value);
+
+// Next.js dev reloads modules on every edit; reuse one pool instead of leaking connections.
+const globalForPool = globalThis as { agentPool?: pg.Pool };
+const pool = (globalForPool.agentPool ??= new pg.Pool({
   connectionString: process.env.DATABASE_URL ?? 'postgres://agent_ro:agent_ro@localhost:5432/demo',
   max: 4,
-});
+}));
 
 export type QueryResult = { columns: string[]; rows: Record<string, unknown>[] };
 

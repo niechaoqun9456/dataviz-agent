@@ -1,3 +1,5 @@
 pnpm-lock.yaml
 db/dumps/
 runs/
+.next/
+next-env.d.ts

@@ -3,10 +3,12 @@
  * wrong; runTool turns every failure into error text the model reads and fixes,
  * so one bad call never crashes the run.
  *
- * To add a tool: define it below with defineTool and add it to `tools`.
+ * To add a tool: define a Tool object below and add it to `tools`.
  */
 import type OpenAI from 'openai';
+import { buildChart, type ChartSpec } from './chart.ts';
 import { MAX_ROWS, quoteIdent, readOnlyQuery, runCappedQuery } from './db.ts';
+import type { Session } from './session.ts';
 import { checkReadOnlySql } from './sql-guard.ts';
 
 type ToolDefinition = OpenAI.Chat.Completions.ChatCompletionFunctionTool;
@@ -17,10 +19,17 @@ type Tool = {
   description: string;
   /** JSON Schema of each argument; every argument is required. */
   args: Record<string, object>;
-  run: (args: ToolArgs) => Promise<unknown>;
+  /** Returns what the model sees, as JSON. */
+  run: (args: ToolArgs, context: ToolContext) => Promise<unknown>;
 };
 
-export type ToolResult = { ok: boolean; output: string };
+type ToolContext = {
+  session: Session;
+  /** Shows a chart to the user. Only render_chart calls it. */
+  showChart: (spec: ChartSpec) => void;
+};
+
+export type ToolResult = { ok: boolean; output: string; chart?: ChartSpec };
 
 const SAMPLE_ROW_COUNT = 5;
 const MAX_CELL_CHARS = 120;
@@ -101,15 +110,18 @@ const sampleRows: Tool = {
 const runSql: Tool = {
   name: 'run_sql',
   description:
-    `Run one read-only PostgreSQL SELECT and return its rows (at most ${MAX_ROWS}). ` +
+    `Run one read-only PostgreSQL SELECT and return its rows (at most ${MAX_ROWS}) with a query_id for render_chart. ` +
     'Schema-qualify every table, such as chinook.invoice. Aggregate in SQL rather than fetching raw rows.',
   args: { sql: { type: 'string' } },
-  async run(args) {
+  async run(args, { session }) {
     const check = await checkReadOnlySql(requireString(args, 'sql'));
     if (!check.ok) throw new Error(check.error);
 
     const result = await runCappedQuery(check.statement);
+    const queryId = `q${session.queries.size + 1}`;
+    session.queries.set(queryId, result);
     return {
+      query_id: queryId,
       columns: result.columns,
       row_count: result.rows.length,
       truncated: result.truncated,
@@ -118,7 +130,36 @@ const runSql: Tool = {
   },
 };
 
-const tools: Tool[] = [listTables, describeTable, sampleRows, runSql];
+const renderChart: Tool = {
+  name: 'render_chart',
+  description:
+    'Show the user a chart of one run_sql result. Pass its query_id and a Vega-Lite v6 spec without "data": ' +
+    'the query rows are added automatically. Use the column names as fields. ' +
+    'Shape the data in SQL first, so the spec only maps columns to marks.',
+  args: {
+    query_id: { type: 'string', description: 'The query_id returned by run_sql, such as q1.' },
+    spec: {
+      type: 'object',
+      description:
+        'Vega-Lite spec without "data", such as {"title": "...", "mark": "bar", "encoding": {"x": {...}, "y": {...}}}.',
+    },
+  },
+  async run(args, { session, showChart }) {
+    const queryId = requireString(args, 'query_id');
+    const query = session.queries.get(queryId);
+    if (!query) throw new Error(`Unknown query_id "${queryId}". Use the query_id that run_sql returned.`);
+
+    const chart = buildChart(args.spec, query);
+    if (!chart.ok) throw new Error(chart.error);
+    if (chart.warnings.length > 0) {
+      throw new Error(`Vega-Lite would drop parts of this spec: ${chart.warnings.join('; ')}`);
+    }
+    showChart(chart.spec);
+    return { shown: true, rows_plotted: query.rows.length };
+  },
+};
+
+const tools: Tool[] = [listTables, describeTable, sampleRows, runSql, renderChart];
 
 /** The tool list in the format the chat completions API expects. */
 export const toolDefinitions: ToolDefinition[] = tools.map((tool) => ({
@@ -136,13 +177,15 @@ export const toolDefinitions: ToolDefinition[] = tools.map((tool) => ({
 }));
 
 /** Runs one tool call from the model. Never throws: failures come back as `ok: false` with error text. */
-export async function runTool(name: string, rawArgs: string): Promise<ToolResult> {
+export async function runTool(name: string, rawArgs: string, session: Session): Promise<ToolResult> {
   const tool = tools.find((candidate) => candidate.name === name);
   if (!tool) return { ok: false, output: `Error: unknown tool "${name}".` };
 
   try {
     const args: ToolArgs = rawArgs.trim() === '' ? {} : JSON.parse(rawArgs);
-    return { ok: true, output: JSON.stringify(await tool.run(args)) };
+    let chart: ChartSpec | undefined;
+    const output = await tool.run(args, { session, showChart: (spec) => (chart = spec) });
+    return { ok: true, output: JSON.stringify(output), chart };
   } catch (error) {
     const message =
       error instanceof SyntaxError ? `arguments are not valid JSON (${error.message})` : (error as Error).message;

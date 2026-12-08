@@ -2,14 +2,14 @@
  * The agent loop: send the conversation to the model, run every tool call it
  * makes, append the results, and repeat until the model answers without
  * calling a tool or the step limit is reached. Every model call and tool call
- * is recorded in a RunTrace.
+ * is recorded in a RunTrace. One run answers one question; pass the same
+ * Session to the next run for follow-up questions.
  */
 import OpenAI from 'openai';
 import { randomUUID } from 'node:crypto';
-import { SYSTEM_PROMPT } from './prompt.ts';
+import type { ChartSpec } from './chart.ts';
+import type { Message, Session } from './session.ts';
 import { runTool, toolDefinitions } from './tools.ts';
-
-type Message = OpenAI.Chat.Completions.ChatCompletionMessageParam;
 
 // DeepSeek adds fields that the OpenAI SDK types do not declare.
 type DeepSeekMessage = OpenAI.Chat.Completions.ChatCompletionMessage & { reasoning_content?: string | null };
@@ -19,7 +19,7 @@ export type Usage = { prompt_tokens: number; completion_tokens: number; prompt_c
 
 export type TraceStep =
   | { type: 'model'; durationMs: number; usage: Usage; reasoning: string | null; content: string | null }
-  | { type: 'tool'; name: string; args: string; durationMs: number; ok: boolean; output: string };
+  | { type: 'tool'; name: string; args: string; durationMs: number; ok: boolean; output: string; chart?: ChartSpec };
 
 export type RunTrace = {
   id: string;
@@ -29,6 +29,8 @@ export type RunTrace = {
   durationMs: number;
   status: 'answered' | 'step_limit' | 'error';
   answer: string | null;
+  /** The last chart render_chart showed during this run, if any. */
+  chart: ChartSpec | null;
   error?: string;
   /** Totals across all model calls. */
   usage: Usage;
@@ -38,6 +40,8 @@ export type RunTrace = {
 export type AgentOptions = {
   client: OpenAI;
   model: string;
+  /** The conversation so far. runAgent appends this run's messages to it. */
+  session: Session;
   /** Maximum number of model calls. Default 20. */
   maxSteps?: number;
   /** Called after each model call and tool call, for live output. */
@@ -45,17 +49,15 @@ export type AgentOptions = {
 };
 
 export async function runAgent(question: string, options: AgentOptions): Promise<RunTrace> {
-  const { client, model, maxSteps = 20, onStep } = options;
+  const { client, model, session, maxSteps = 20, onStep } = options;
+  const { messages } = session;
   const trace = newTrace(question, model);
   const record = (step: TraceStep) => {
     trace.steps.push(step);
     onStep?.(step);
   };
 
-  const messages: Message[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: question },
-  ];
+  messages.push({ role: 'user', content: question });
 
   try {
     for (let step = 0; step < maxSteps; step++) {
@@ -83,7 +85,8 @@ export async function runAgent(question: string, options: AgentOptions): Promise
       for (const call of toolCalls) {
         const { name, arguments: args } = call.function;
         const started = Date.now();
-        const result = await runTool(name, args);
+        const result = await runTool(name, args, session);
+        if (result.chart) trace.chart = result.chart;
         record({ type: 'tool', name, args, durationMs: Date.now() - started, ...result });
         messages.push({ role: 'tool', tool_call_id: call.id, content: result.output });
       }
@@ -124,6 +127,7 @@ function newTrace(question: string, model: string): RunTrace {
     durationMs: 0,
     status: 'step_limit', // Overwritten unless the loop runs out of steps.
     answer: null,
+    chart: null,
     usage: { prompt_tokens: 0, completion_tokens: 0, prompt_cache_hit_tokens: 0 },
     steps: [],
   };
