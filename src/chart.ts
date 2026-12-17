@@ -94,3 +94,24 @@ function findUnknownFields(spec: object, columns: string[]): string[] {
 
   return [...referenced].filter((field) => !known.has(field));
 }
+
+/**
+ * Renders a built chart to PNG on the server, so the model can look at what
+ * the user will see. 2x zoom keeps axis labels readable for the vision model.
+ */
+export async function renderChartPng(spec: ChartSpec): Promise<Buffer> {
+  const { parse, View } = await import('vega');
+  const { Resvg } = await import('@resvg/resvg-js');
+  const view = new View(parse(compile(spec).spec), { renderer: 'none' });
+  try {
+    const svg = await view.toSVG();
+    const resvg = new Resvg(svg, {
+      background: 'white',
+      fitTo: { mode: 'zoom', value: 2 },
+      font: { loadSystemFonts: true, defaultFontFamily: 'DejaVu Sans' },
+    });
+    return resvg.render().asPng();
+  } finally {
+    view.finalize();
+  }
+}

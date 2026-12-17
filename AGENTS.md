@@ -10,6 +10,8 @@ Guidance for coding agents working in this repository. The README covers what th
 | `src/session.ts`   | Chat history and query results shared across follow-ups           |
 | `src/chart.ts`     | Validates Vega-Lite specs and injects the query rows              |
 | `src/llm.ts`       | DeepSeek client and model name                                    |
+| `src/grade.ts`     | Grades an answer against gold query rows                          |
+| `evals/`           | Eval questions with gold SQL, and the `pnpm eval` runner          |
 | `src/traces.ts`    | Saves each run to `runs/<id>.json`                                |
 | `src/prompt.ts`    | The system prompt                                                 |
 | `src/tools.ts`     | Tool definitions and `runTool`                                    |
@@ -27,6 +29,7 @@ pnpm check        # format check, typecheck, tests: run before every commit
 pnpm format       # apply Prettier
 pnpm ask "..."    # live run; needs DEEPSEEK_API_KEY and costs API credit
 pnpm dev          # web UI on :3000
+pnpm eval         # eval set; ~20 live runs, costs API credit
 ```
 
 Node runs the CLI and tests from `src/` directly (type stripping), so there is no build step. Use only erasable TypeScript syntax: no `enum`, `namespace`, or constructor parameter properties. Import local files with their `.ts` extension.
@@ -38,6 +41,7 @@ Node runs the CLI and tests from `src/` directly (type stripping), so there is n
 - **Adding a tool:** define a `Tool` object in `src/tools.ts` and add it to the `tools` array. Its `description` is what the model reads, so say when to use it.
 - **DeepSeek thinking mode:** keep each assistant message whole in the history. Dropping `reasoning_content` makes the API return 400.
 - **Charts only show queried rows.** `render_chart` takes a `query_id`, never data; `buildChart` rejects a spec with `data` and fills it from the session.
+- **Evals:** add a question only with gold SQL you ran yourself and whose answer has no ties. Run `pnpm eval` after changing the prompt, a tool, or the loop, and report the pass rate.
 - **Traces are the contract** for the CLI, and later for the UI and evals. Changing `RunTrace` or `TraceStep` means updating every reader.
 - **Tests** run with `node:test` next to the code (`*.test.ts`). Add tests for safety behavior and pure logic, not for model output.
 

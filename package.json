@@ -17,9 +17,11 @@
     "test": "node --test 'src/**/*.test.ts'",
     "typecheck": "tsc",
     "format": "prettier --write .",
-    "check": "prettier --check . && next typegen && tsc && pnpm test"
+    "check": "prettier --check . && next typegen && tsc && pnpm test",
+    "eval": "node --env-file-if-exists=.env evals/run.ts"
   },
   "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
     "ajv": "^8.20.0",
     "libpg-query": "^18.3.0",
     "next": "16.5.1",

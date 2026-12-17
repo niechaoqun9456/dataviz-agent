@@ -52,7 +52,9 @@ function ToolStep({ step }: { step: Extract<TraceStep, { type: 'tool' }> }) {
             step.ok ? 'bg-stone-100 text-stone-700' : 'bg-red-50 text-red-700'
           }`}
         >
-          {step.chart ? 'Chart shown to the user.' : prettyJson(step.output)}
+          {step.chart
+            ? 'Chart shown to the user and sent back to the model as an image for review.'
+            : prettyJson(step.output)}
         </pre>
       </div>
     </details>
@@ -62,6 +64,7 @@ function ToolStep({ step }: { step: Extract<TraceStep, { type: 'tool' }> }) {
 function summarizeArgs(step: Extract<TraceStep, { type: 'tool' }>): string {
   const args = parseArgs(step.args);
   if (step.name === 'run_sql' && typeof args.sql === 'string') return args.sql.replace(/\s+/g, ' ');
+  if (step.name === 'ask_user' && typeof args.question === 'string') return args.question;
   if (step.name === 'render_chart') return `${args.query_id} · ${(args.spec as { title?: string })?.title ?? 'chart'}`;
   return Object.values(args).join('.');
 }

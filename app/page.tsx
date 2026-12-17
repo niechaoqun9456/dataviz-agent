@@ -102,12 +102,15 @@ function TurnView({ turn, running }: { turn: Turn; running: boolean }) {
     <section className="space-y-3">
       <p className="ml-auto w-fit max-w-[85%] rounded-2xl bg-stone-900 px-4 py-2 text-white">{turn.question}</p>
       {turn.steps.length > 0 && <Trace steps={turn.steps} running={running} />}
-      {trace?.chart && (
-        <div className="rounded-lg border border-stone-200 bg-white p-3">
-          <Chart spec={trace.chart} />
+      {trace?.charts.map((spec, index) => (
+        <div key={index} className="rounded-lg border border-stone-200 bg-white p-3">
+          <Chart spec={spec} />
         </div>
+      ))}
+      {trace?.status === 'needs_input' && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900">{trace.answer}</p>
       )}
-      {trace?.answer && (
+      {trace?.status === 'answered' && trace.answer && (
         <div className="prose prose-sm prose-stone max-w-none prose-pre:bg-stone-900 prose-code:before:content-none prose-code:after:content-none">
           <Markdown remarkPlugins={[remarkGfm]}>{trace.answer}</Markdown>
         </div>

@@ -11,6 +11,8 @@ import type { ChartSpec } from './chart.ts';
 import type { Message, Session } from './session.ts';
 import { runTool, toolDefinitions } from './tools.ts';
 
+type ToolMessage = OpenAI.Chat.Completions.ChatCompletionToolMessageParam;
+
 // DeepSeek adds fields that the OpenAI SDK types do not declare.
 type DeepSeekMessage = OpenAI.Chat.Completions.ChatCompletionMessage & { reasoning_content?: string | null };
 type DeepSeekUsage = OpenAI.CompletionUsage & { prompt_cache_hit_tokens?: number };
@@ -19,7 +21,18 @@ export type Usage = { prompt_tokens: number; completion_tokens: number; prompt_c
 
 export type TraceStep =
   | { type: 'model'; durationMs: number; usage: Usage; reasoning: string | null; content: string | null }
-  | { type: 'tool'; name: string; args: string; durationMs: number; ok: boolean; output: string; chart?: ChartSpec };
+  | {
+      type: 'tool';
+      name: string;
+      args: string;
+      durationMs: number;
+      ok: boolean;
+      output: string;
+      chart?: ChartSpec;
+      replacesPrevious?: boolean;
+      /** For ask_user: the question shown to the user. */
+      question?: string;
+    };
 
 export type RunTrace = {
   id: string;
@@ -27,10 +40,11 @@ export type RunTrace = {
   model: string;
   startedAt: string;
   durationMs: number;
-  status: 'answered' | 'step_limit' | 'error';
+  /** needs_input: the agent asked the user a clarifying question (in `answer`) and stopped. */
+  status: 'answered' | 'needs_input' | 'step_limit' | 'error';
   answer: string | null;
-  /** The last chart render_chart showed during this run, if any. */
-  chart: ChartSpec | null;
+  /** Charts shown during this run, in order. A chart rendered with replaces_previous takes the last one's place. */
+  charts: ChartSpec[];
   error?: string;
   /** Totals across all model calls. */
   usage: Usage;
@@ -85,11 +99,21 @@ export async function runAgent(question: string, options: AgentOptions): Promise
       for (const call of toolCalls) {
         const { name, arguments: args } = call.function;
         const started = Date.now();
-        const result = await runTool(name, args, session);
-        if (result.chart) trace.chart = result.chart;
+        const { chartPng, ...result } = await runTool(name, args, session);
+        if (result.chart) {
+          if (result.replacesPrevious) trace.charts.pop();
+          trace.charts.push(result.chart);
+        }
+        if (result.question) {
+          trace.status = 'needs_input';
+          trace.answer = result.question;
+        }
+        // The PNG goes to the model only; traces stay small and keep the spec instead.
         record({ type: 'tool', name, args, durationMs: Date.now() - started, ...result });
-        messages.push({ role: 'tool', tool_call_id: call.id, content: result.output });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: toolContent(result.output, chartPng) });
       }
+      // Every tool call needs a result message before the next request, so stop only after the batch.
+      if (trace.status === 'needs_input') break;
     }
   } catch (error) {
     // Tool failures never reach here (runTool returns them); this is an API or network failure.
@@ -116,6 +140,14 @@ async function callModel(client: OpenAI, model: string, messages: Message[]) {
   };
 }
 
+/** A tool result as message content: plain text, or text plus the rendered chart for the model to review. */
+function toolContent(output: string, chartPng: Buffer | undefined): ToolMessage['content'] {
+  if (!chartPng) return output;
+  // DeepSeek accepts images in tool messages, although the OpenAI SDK types only allow text there.
+  const image = { type: 'image_url', image_url: { url: `data:image/png;base64,${chartPng.toString('base64')}` } };
+  return [{ type: 'text', text: output }, image] as unknown as ToolMessage['content'];
+}
+
 function newTrace(question: string, model: string): RunTrace {
   const startedAt = new Date().toISOString();
   return {
@@ -127,7 +159,7 @@ function newTrace(question: string, model: string): RunTrace {
     durationMs: 0,
     status: 'step_limit', // Overwritten unless the loop runs out of steps.
     answer: null,
-    chart: null,
+    charts: [],
     usage: { prompt_tokens: 0, completion_tokens: 0, prompt_cache_hit_tokens: 0 },
     steps: [],
   };

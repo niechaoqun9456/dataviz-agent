@@ -22,6 +22,14 @@
     "incremental": true,
     "esModuleInterop": true
   },
-  "include": ["next-env.d.ts", "next.config.ts", "src", "app", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
+  "include": [
+    "next-env.d.ts",
+    "next.config.ts",
+    "src",
+    "evals",
+    "app",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
+  ],
   "exclude": ["node_modules"]
 }

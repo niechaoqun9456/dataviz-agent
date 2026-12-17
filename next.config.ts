@@ -1,8 +1,9 @@
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
-  // libpg-query loads a WebAssembly build of the Postgres parser at runtime; bundling breaks that.
-  serverExternalPackages: ['libpg-query'],
+  // Both load native or WebAssembly code at runtime, which bundling breaks:
+  // libpg-query (the Postgres parser) and @resvg/resvg-js (chart PNGs for the self-check).
+  serverExternalPackages: ['libpg-query', '@resvg/resvg-js'],
   turbopack: {
     rules: {
       '*.css': { loaders: ['@tailwindcss/turbopack'] },

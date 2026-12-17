@@ -6,7 +6,7 @@
  * To add a tool: define a Tool object below and add it to `tools`.
  */
 import type OpenAI from 'openai';
-import { buildChart, type ChartSpec } from './chart.ts';
+import { buildChart, renderChartPng, type ChartSpec } from './chart.ts';
 import { MAX_ROWS, quoteIdent, readOnlyQuery, runCappedQuery } from './db.ts';
 import type { Session } from './session.ts';
 import { checkReadOnlySql } from './sql-guard.ts';
@@ -26,10 +26,22 @@ type Tool = {
 type ToolContext = {
   session: Session;
   /** Shows a chart to the user. Only render_chart calls it. */
-  showChart: (spec: ChartSpec) => void;
+  showChart: (spec: ChartSpec, png: Buffer, replacesPrevious: boolean) => void;
+  /** Ends the run with a question for the user. Only ask_user calls it. */
+  askUser: (question: string) => void;
 };
 
-export type ToolResult = { ok: boolean; output: string; chart?: ChartSpec };
+export type ToolResult = {
+  ok: boolean;
+  output: string;
+  chart?: ChartSpec;
+  /** For render_chart: whether this chart replaces the last one shown instead of adding to it. */
+  replacesPrevious?: boolean;
+  /** The rendered chart, sent to the model with the tool result so it can review what the user sees. */
+  chartPng?: Buffer;
+  /** Set by ask_user: the run should stop and wait for the user's answer. */
+  question?: string;
+};
 
 const SAMPLE_ROW_COUNT = 5;
 const MAX_CELL_CHARS = 120;
@@ -143,6 +155,10 @@ const renderChart: Tool = {
       description:
         'Vega-Lite spec without "data", such as {"title": "...", "mark": "bar", "encoding": {"x": {...}, "y": {...}}}.',
     },
+    replaces_previous: {
+      type: 'boolean',
+      description: 'true to replace the last chart you showed (a fix after review); false to show an additional chart.',
+    },
   },
   async run(args, { session, showChart }) {
     const queryId = requireString(args, 'query_id');
@@ -154,12 +170,37 @@ const renderChart: Tool = {
     if (chart.warnings.length > 0) {
       throw new Error(`Vega-Lite would drop parts of this spec: ${chart.warnings.join('; ')}`);
     }
-    showChart(chart.spec);
-    return { shown: true, rows_plotted: query.rows.length };
+    showChart(chart.spec, await renderChartPng(chart.spec), args.replaces_previous === true);
+    return {
+      shown: true,
+      rows_plotted: query.rows.length,
+      review:
+        'The image is the chart the user now sees. Check that it answers the question and is readable: ' +
+        'right chart type, sorted where it helps, no overlapping or cut-off labels, clear title and axis titles. ' +
+        'If not, call render_chart again with a fixed spec and replaces_previous: true.',
+    };
   },
 };
 
-const tools: Tool[] = [listTables, describeTable, sampleRows, runSql, renderChart];
+const askUser: Tool = {
+  name: 'ask_user',
+  description:
+    'Ask the user one short clarifying question and stop until they answer. Use it only when the question has ' +
+    'several reasonable readings that lead to clearly different answers, such as an undefined metric or time range. ' +
+    'If one reading is clearly most likely, answer it and state the assumption instead.',
+  args: {
+    question: {
+      type: 'string',
+      description: 'The question, offering the likely readings, such as "Revenue by calendar year or fiscal year?"',
+    },
+  },
+  async run(args, { askUser }) {
+    askUser(requireString(args, 'question'));
+    return { asked: true };
+  },
+};
+
+const tools: Tool[] = [listTables, describeTable, sampleRows, runSql, renderChart, askUser];
 
 /** The tool list in the format the chat completions API expects. */
 export const toolDefinitions: ToolDefinition[] = tools.map((tool) => ({
@@ -183,9 +224,15 @@ export async function runTool(name: string, rawArgs: string, session: Session): 
 
   try {
     const args: ToolArgs = rawArgs.trim() === '' ? {} : JSON.parse(rawArgs);
-    let chart: ChartSpec | undefined;
-    const output = await tool.run(args, { session, showChart: (spec) => (chart = spec) });
-    return { ok: true, output: JSON.stringify(output), chart };
+    const result: ToolResult = { ok: true, output: '' };
+    const output = await tool.run(args, {
+      session,
+      showChart: (spec, png, replacesPrevious) =>
+        Object.assign(result, { chart: spec, chartPng: png, replacesPrevious }),
+      askUser: (question) => (result.question = question),
+    });
+    result.output = JSON.stringify(output);
+    return result;
   } catch (error) {
     const message =
       error instanceof SyntaxError ? `arguments are not valid JSON (${error.message})` : (error as Error).message;

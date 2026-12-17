@@ -30,12 +30,17 @@ const tracePath = await saveTrace(trace);
 
 console.log();
 if (trace.status === 'answered') console.log(trace.answer);
+else if (trace.status === 'needs_input') console.log(styleText('yellow', `The agent asks: ${trace.answer}`));
 else if (trace.status === 'error') console.log(styleText('red', `Run failed: ${trace.error}`));
 else console.log(styleText('red', 'Stopped: step limit reached.'));
-if (trace.chart) console.log(styleText('dim', '\nChart saved in the trace. Open the web UI (pnpm dev) to see it.'));
+if (trace.charts.length > 0) {
+  console.log(
+    styleText('dim', `\n${trace.charts.length} chart(s) saved in the trace. Open the web UI (pnpm dev) to see them.`),
+  );
+}
 console.log(styleText('dim', `\n${summarize(trace)}\ntrace: ${tracePath}`));
 
-process.exit(trace.status === 'answered' ? 0 : 1);
+process.exit(trace.status === 'answered' || trace.status === 'needs_input' ? 0 : 1);
 
 function printStep(step: TraceStep): void {
   if (step.type === 'model') {

@@ -1,0 +1,110 @@
+[
+  {
+    "id": "chinook-track-count",
+    "question": "How many tracks are in the Chinook catalog?",
+    "gold_sql": "SELECT count(*) AS tracks FROM chinook.track"
+  },
+  {
+    "id": "chinook-long-tracks",
+    "question": "How many Chinook tracks are longer than 10 minutes?",
+    "gold_sql": "SELECT count(*) AS tracks FROM chinook.track WHERE milliseconds > 600000"
+  },
+  {
+    "id": "chinook-top-genres",
+    "question": "Which 5 genres earned the most revenue in Chinook?",
+    "gold_sql": "SELECT g.name AS genre, sum(il.unit_price * il.quantity) AS revenue FROM chinook.invoice_line il JOIN chinook.track t USING (track_id) JOIN chinook.genre g USING (genre_id) GROUP BY g.name ORDER BY revenue DESC LIMIT 5",
+    "expects_chart": true
+  },
+  {
+    "id": "chinook-top-artists",
+    "question": "Which 5 artists sold the most track units in Chinook?",
+    "gold_sql": "SELECT ar.name AS artist, sum(il.quantity) AS units FROM chinook.invoice_line il JOIN chinook.track t USING (track_id) JOIN chinook.album al USING (album_id) JOIN chinook.artist ar ON ar.artist_id = al.artist_id GROUP BY ar.name ORDER BY units DESC LIMIT 5",
+    "expects_chart": true
+  },
+  {
+    "id": "chinook-revenue-by-year",
+    "question": "What was Chinook's total invoice revenue in each year?",
+    "gold_sql": "SELECT extract(year FROM invoice_date)::int AS year, sum(total) AS revenue FROM chinook.invoice GROUP BY 1 ORDER BY 1",
+    "expects_chart": true
+  },
+  {
+    "id": "chinook-top-support-rep",
+    "question": "Which Chinook support rep's customers spent the most in total, and how much?",
+    "gold_sql": "SELECT e.first_name || ' ' || e.last_name AS rep, sum(i.total) AS revenue FROM chinook.invoice i JOIN chinook.customer c USING (customer_id) JOIN chinook.employee e ON e.employee_id = c.support_rep_id GROUP BY 1 ORDER BY revenue DESC LIMIT 1"
+  },
+  {
+    "id": "chinook-media-types",
+    "question": "How many Chinook tracks are there of each media type?",
+    "gold_sql": "SELECT m.name AS media_type, count(*) AS tracks FROM chinook.track t JOIN chinook.media_type m USING (media_type_id) GROUP BY m.name ORDER BY tracks DESC",
+    "expects_chart": true
+  },
+  {
+    "id": "pagila-most-rented-film",
+    "question": "Which film in the DVD rental store was rented the most times, and how many times?",
+    "gold_sql": "SELECT f.title, count(*) AS rentals FROM pagila.rental r JOIN pagila.inventory i USING (inventory_id) JOIN pagila.film f USING (film_id) GROUP BY f.film_id, f.title ORDER BY rentals DESC LIMIT 1"
+  },
+  {
+    "id": "pagila-films-by-rating",
+    "question": "How many films does the DVD store have in each MPAA rating?",
+    "gold_sql": "SELECT rating, count(*) AS films FROM pagila.film GROUP BY rating ORDER BY films DESC",
+    "expects_chart": true
+  },
+  {
+    "id": "pagila-avg-film-length",
+    "question": "What is the average film length in minutes in the DVD store, to two decimals?",
+    "gold_sql": "SELECT round(avg(length), 2) AS avg_minutes FROM pagila.film"
+  },
+  {
+    "id": "pagila-top-category-revenue",
+    "question": "Which film category brought in the most rental payment revenue in the DVD store?",
+    "gold_sql": "SELECT c.name AS category, sum(p.amount) AS revenue FROM pagila.payment p JOIN pagila.rental r USING (rental_id) JOIN pagila.inventory i USING (inventory_id) JOIN pagila.film_category fc USING (film_id) JOIN pagila.category c USING (category_id) GROUP BY c.name ORDER BY revenue DESC LIMIT 1"
+  },
+  {
+    "id": "pagila-top-actor",
+    "question": "Which actor appears in the most films in the DVD store catalog?",
+    "gold_sql": "SELECT a.first_name || ' ' || a.last_name AS actor, count(*) AS films FROM pagila.film_actor fa JOIN pagila.actor a USING (actor_id) GROUP BY a.actor_id, 1 ORDER BY films DESC LIMIT 1"
+  },
+  {
+    "id": "pagila-top-customer",
+    "question": "Which DVD store customer paid the most in total? Give their name and the amount.",
+    "gold_sql": "SELECT c.first_name || ' ' || c.last_name AS customer, sum(p.amount) AS paid FROM pagila.payment p JOIN pagila.customer c USING (customer_id) GROUP BY c.customer_id, 1 ORDER BY paid DESC LIMIT 1"
+  },
+  {
+    "id": "northwind-category-sales",
+    "question": "What were Northwind's total sales by product category, after discounts?",
+    "gold_sql": "SELECT c.category_name, sum(od.unit_price * od.quantity * (1 - od.discount)) AS sales FROM northwind.order_details od JOIN northwind.products p USING (product_id) JOIN northwind.categories c USING (category_id) GROUP BY 1 ORDER BY sales DESC",
+    "expects_chart": true
+  },
+  {
+    "id": "northwind-top-product",
+    "question": "Which Northwind product had the highest total sales after discounts?",
+    "gold_sql": "SELECT p.product_name, sum(od.unit_price * od.quantity * (1 - od.discount)) AS sales FROM northwind.order_details od JOIN northwind.products p USING (product_id) GROUP BY 1 ORDER BY sales DESC LIMIT 1"
+  },
+  {
+    "id": "northwind-orders-by-year",
+    "question": "How many Northwind orders were placed each year?",
+    "gold_sql": "SELECT extract(year FROM order_date)::int AS year, count(*) AS orders FROM northwind.orders GROUP BY 1 ORDER BY 1",
+    "expects_chart": true
+  },
+  {
+    "id": "northwind-top-customer",
+    "question": "Which Northwind customer company had the highest total sales after discounts?",
+    "gold_sql": "SELECT c.company_name, sum(od.unit_price * od.quantity * (1 - od.discount)) AS sales FROM northwind.order_details od JOIN northwind.orders o USING (order_id) JOIN northwind.customers c USING (customer_id) GROUP BY 1 ORDER BY sales DESC LIMIT 1"
+  },
+  {
+    "id": "northwind-shipper-orders",
+    "question": "How many Northwind orders did each shipping company carry?",
+    "gold_sql": "SELECT s.company_name AS shipper, count(*) AS orders FROM northwind.orders o JOIN northwind.shippers s ON s.shipper_id = o.ship_via GROUP BY 1 ORDER BY orders DESC",
+    "expects_chart": true
+  },
+  {
+    "id": "northwind-discontinued",
+    "question": "How many Northwind products are discontinued?",
+    "gold_sql": "SELECT count(*) AS products FROM northwind.products WHERE discontinued = 1"
+  },
+  {
+    "id": "northwind-reorder",
+    "question": "How many Northwind products have fewer units in stock than their reorder level?",
+    "gold_sql": "SELECT count(*) AS products FROM northwind.products WHERE units_in_stock < reorder_level"
+  }
+]
